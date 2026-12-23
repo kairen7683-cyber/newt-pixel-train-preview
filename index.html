@@ -1,0 +1,774 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Newt's Drawer · 픽셀 심야 바다 열차 라이브 미리보기</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #050814;
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    color: #fff;
+  }
+  #stage {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: #040610;
+  }
+  canvas#pixelCanvas {
+    width: 100%; height: 100%;
+    object-fit: cover;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    display: block;
+    cursor: pointer;
+  }
+  /* Optional Newt's Drawer Clock Preview Overlay */
+  #clockOverlay {
+    position: fixed; top: 11%; left: 0; right: 0;
+    text-align: center; pointer-events: none;
+    transition: opacity 0.3s ease;
+    text-shadow: 0 2px 16px rgba(0,0,0,0.65);
+  }
+  #clockOverlay.hidden { opacity: 0; }
+  #clockTime {
+    font-size: 56px; font-weight: 200; letter-spacing: -2px; line-height: 1;
+    color: rgba(255,255,255,0.95);
+  }
+  #clockDate {
+    margin-top: 8px; font-size: 13px; font-weight: 500; letter-spacing: 0.4px;
+    color: rgba(226, 232, 240, 0.82);
+  }
+  /* Minimal Floating Controls */
+  #controls {
+    position: fixed; bottom: max(18px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 8px; border-radius: 999px;
+    background: rgba(10, 15, 32, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+    z-index: 20;
+  }
+  .ctrl-btn {
+    border: none; background: transparent; color: rgba(226,232,240,0.78);
+    font-size: 11.5px; font-weight: 600; padding: 6px 11px; border-radius: 999px;
+    cursor: pointer; white-space: nowrap; transition: all 0.18s ease;
+  }
+  .ctrl-btn.active {
+    background: rgba(139, 92, 246, 0.38);
+    color: #fff;
+    box-shadow: inset 0 0 0 1px rgba(196, 181, 253, 0.4);
+  }
+  .ctrl-btn:active { transform: scale(0.94); }
+  #hint {
+    position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    font-size: 11px; color: rgba(226,232,240,0.75);
+    background: rgba(10,15,32,0.48); border: 1px solid rgba(255,255,255,0.1);
+    padding: 5px 12px; border-radius: 999px; backdrop-filter: blur(10px);
+    pointer-events: none; white-space: nowrap;
+    transition: opacity 0.8s ease;
+  }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="pixelCanvas"></canvas>
+  </div>
+
+  <div id="hint">✨ 하늘 터치: 별똥별 · 바다/기차 터치: 물결 &amp; 증기</div>
+
+  <div id="clockOverlay">
+    <div id="clockTime">17:26</div>
+    <div id="clockDate">12월 23일 수요일 · Newt's Drawer</div>
+  </div>
+
+  <div id="controls">
+    <button class="ctrl-btn active" data-weather="clear">🌙 맑은 밤</button>
+    <button class="ctrl-btn" data-weather="rain">🌧️ 밤비</button>
+    <button class="ctrl-btn" data-weather="snow">❄️ 눈밤</button>
+    <button class="ctrl-btn active" id="btnToggleClock">🕒 시계</button>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('pixelCanvas');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // Internal crisp pixel-art resolution (portrait 9:16 ~ adaptive)
+  let PW = 180;
+  let PH = 320;
+
+  function resize() {
+    const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+    PH = 320;
+    PW = Math.max(150, Math.min(360, Math.round(PH * aspect)));
+    canvas.width = PW;
+    canvas.height = PH;
+    ctx.imageSmoothingEnabled = false;
+    initWorld();
+  }
+
+  // Bayer 4x4 ordered dithering matrix
+  const BAYER4 = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5]
+  ];
+
+  // Palette (Cozy Midnight Indigo + Warm Amber Lantern Glow)
+  const SKY_PALETTE = [
+    [6, 9, 24],
+    [9, 14, 34],
+    [13, 21, 48],
+    [18, 29, 64],
+    [24, 38, 82],
+    [32, 49, 96]
+  ];
+
+  let weatherMode = 'clear'; // 'clear' | 'rain' | 'snow'
+  let stars = [];
+  let clouds = [];
+  let fireflies = [];
+  let shootingStars = [];
+  let steamPuffs = [];
+  let ripples = [];
+  let raindrops = [];
+  let snowflakes = [];
+  let mountainBack = [];
+  let mountainFront = [];
+  let villageLights = [];
+
+  // Scene vertical anchors (top 40% clean dark sky for clock)
+  let horizonY = 196;
+  let bridgeTopY = 202;
+  let waterStartY = 224;
+
+  // Train state
+  const CAR_COUNT = 6;
+  const CAR_W = 22;
+  const CAR_GAP = 2;
+  const LOCO_W = 26;
+  const TOTAL_TRAIN_W = LOCO_W + CAR_COUNT * (CAR_W + CAR_GAP);
+  let trainX = -TOTAL_TRAIN_W * 0.35;
+  const TRAIN_SPEED = 14; // pixels per second (calm, hypnotic cruise)
+
+  function rand(min, max) { return min + Math.random() * (max - min); }
+  function randInt(min, max) { return Math.floor(rand(min, max + 1)); }
+
+  function initWorld() {
+    horizonY = Math.round(PH * 0.61);
+    bridgeTopY = horizonY + 5;
+    waterStartY = bridgeTopY + 22;
+
+    // Stars
+    stars = [];
+    const starCount = Math.round(PW * 0.45);
+    for (let i = 0; i < starCount; i++) {
+      stars.push({
+        x: randInt(2, PW - 3),
+        y: randInt(4, horizonY - 22),
+        phase: rand(0, Math.PI * 2),
+        speed: rand(0.8, 2.6),
+        bright: Math.random() < 0.22,
+        tint: Math.random() < 0.25 ? '#ffe7b3' : (Math.random() < 0.3 ? '#b8d8ff' : '#ffffff')
+      });
+    }
+
+    // Drifting thin pixel clouds
+    clouds = [];
+    for (let i = 0; i < 6; i++) {
+      clouds.push({
+        x: rand(0, PW),
+        y: randInt(26, horizonY - 42),
+        w: randInt(26, 54),
+        h: randInt(4, 8),
+        speed: rand(1.2, 3.0)
+      });
+    }
+
+    // Procedural distant mountain silhouettes
+    mountainBack = new Array(PW);
+    mountainFront = new Array(PW);
+    for (let x = 0; x < PW; x++) {
+      const h1 = Math.sin(x * 0.032 + 0.6) * 14 + Math.sin(x * 0.075) * 6 + Math.cos(x * 0.017) * 9;
+      mountainBack[x] = Math.round(horizonY - 12 - Math.abs(h1));
+      const h2 = Math.sin(x * 0.048 + 2.3) * 9 + Math.cos(x * 0.095) * 4;
+      mountainFront[x] = Math.round(horizonY - 5 - Math.abs(h2));
+    }
+
+    // Tiny distant coastal village lights along the horizon
+    villageLights = [];
+    for (let i = 0; i < 14; i++) {
+      const x = randInt(4, PW - 5);
+      villageLights.push({
+        x,
+        y: randInt(horizonY - 4, horizonY - 1),
+        phase: rand(0, Math.PI * 2),
+        color: Math.random() < 0.7 ? '#ffbe55' : '#ff8c42'
+      });
+    }
+
+    // Fireflies / warm embers
+    fireflies = [];
+    for (let i = 0; i < 18; i++) {
+      fireflies.push({
+        x: rand(0, PW),
+        y: rand(bridgeTopY - 24, PH - 10),
+        vx: rand(-3.5, 3.5),
+        vy: rand(-2.5, 1.5),
+        phase: rand(0, Math.PI * 2),
+        speed: rand(1.5, 3.5)
+      });
+    }
+
+    // Rain & Snow pools
+    raindrops = [];
+    for (let i = 0; i < 55; i++) {
+      raindrops.push({ x: rand(0, PW), y: rand(0, PH), len: randInt(5, 10), speed: rand(130, 190) });
+    }
+    snowflakes = [];
+    for (let i = 0; i < 50; i++) {
+      snowflakes.push({ x: rand(0, PW), y: rand(0, PH), speed: rand(14, 28), drift: rand(0, Math.PI * 2), size: Math.random() < 0.25 ? 2 : 1 });
+    }
+  }
+
+  function px(x, y, color, w = 1, h = 1) {
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.floor(x), Math.floor(y), Math.floor(w), Math.floor(h));
+  }
+
+  function drawDitheredSky() {
+    const bands = SKY_PALETTE.length - 1;
+    for (let y = 0; y < horizonY; y++) {
+      const t = (y / horizonY) * bands;
+      const idx = Math.min(bands - 1, Math.floor(t));
+      const frac = t - idx;
+      const c1 = SKY_PALETTE[idx];
+      const c2 = SKY_PALETTE[idx + 1];
+
+      // Fast horizontal fill with Bayer dithering only in transition zones
+      if (frac < 0.08) {
+        ctx.fillStyle = `rgb(${c1[0]},${c1[1]},${c1[2]})`;
+        ctx.fillRect(0, y, PW, 1);
+      } else if (frac > 0.92) {
+        ctx.fillStyle = `rgb(${c2[0]},${c2[1]},${c2[2]})`;
+        ctx.fillRect(0, y, PW, 1);
+      } else {
+        const threshold = frac * 16;
+        const bRow = BAYER4[y & 3];
+        for (let x = 0; x < PW; x++) {
+          const c = threshold > bRow[x & 3] ? c2 : c1;
+          ctx.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`;
+          ctx.fillRect(x, y, 1, 1);
+        }
+      }
+    }
+  }
+
+  function drawMoonAndStars(time) {
+    const moonX = Math.round(PW * 0.78);
+    const moonY = Math.round(PH * 0.17);
+    const moonR = 9;
+
+    // Soft dithered moon halo
+    for (let dy = -18; dy <= 18; dy++) {
+      for (let dx = -18; dx <= 18; dx++) {
+        const d = Math.hypot(dx, dy);
+        if (d > moonR && d < 18) {
+          const strength = (1 - (d - moonR) / (18 - moonR)) * 0.35;
+          if (strength * 16 > BAYER4[(moonY + dy) & 3][(moonX + dx) & 3]) {
+            px(moonX + dx, moonY + dy, 'rgba(255, 236, 179, 0.18)');
+          }
+        }
+      }
+    }
+
+    // Crisp crescent moon
+    for (let dy = -moonR; dy <= moonR; dy++) {
+      for (let dx = -moonR; dx <= moonR; dx++) {
+        const inOuter = (dx * dx + dy * dy) <= moonR * moonR;
+        const inCut = ((dx - 4) * (dx - 4) + (dy + 2) * (dy + 2)) <= (moonR - 1.2) * (moonR - 1.2);
+        if (inOuter && !inCut) {
+          const shade = dx < -2 ? '#fff7d6' : '#ffe29a';
+          px(moonX + dx, moonY + dy, shade);
+        }
+      }
+    }
+
+    // Twinkling stars
+    const starAlphaMul = weatherMode === 'clear' ? 1 : 0.35;
+    for (const s of stars) {
+      const tw = 0.45 + 0.55 * Math.sin(time * s.speed + s.phase);
+      const a = tw * starAlphaMul;
+      if (a < 0.25) continue;
+      ctx.fillStyle = s.tint;
+      ctx.globalAlpha = a;
+      ctx.fillRect(s.x, s.y, 1, 1);
+      if (s.bright && tw > 0.78) {
+        ctx.globalAlpha = a * 0.45;
+        ctx.fillRect(s.x - 1, s.y, 3, 1);
+        ctx.fillRect(s.x, s.y - 1, 1, 3);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Drifting thin pixel clouds
+    for (const c of clouds) {
+      ctx.fillStyle = weatherMode === 'clear' ? 'rgba(42, 61, 112, 0.32)' : 'rgba(28, 40, 72, 0.55)';
+      ctx.fillRect(Math.floor(c.x), c.y, c.w, Math.max(2, c.h - 2));
+      ctx.fillRect(Math.floor(c.x) + 4, c.y - 2, Math.max(6, c.w - 8), 2);
+      ctx.fillRect(Math.floor(c.x) + 8, c.y + c.h - 2, Math.max(4, c.w - 14), 1);
+    }
+
+    // Shooting stars
+    for (const st of shootingStars) {
+      const progress = st.age / st.life;
+      const alpha = Math.sin(progress * Math.PI);
+      const steps = 12;
+      for (let i = 0; i < steps; i++) {
+        const tx = st.x - st.vx * (i * 0.012);
+        const ty = st.y - st.vy * (i * 0.012);
+        ctx.fillStyle = i < 2 ? '#ffffff' : '#ffe599';
+        ctx.globalAlpha = alpha * (1 - i / steps);
+        ctx.fillRect(Math.floor(tx), Math.floor(ty), i === 0 ? 2 : 1, 1);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawMountainsAndVillage(time) {
+    // Far mountain layer
+    ctx.fillStyle = '#111b3a';
+    for (let x = 0; x < PW; x++) {
+      ctx.fillRect(x, mountainBack[x], 1, horizonY - mountainBack[x]);
+    }
+    // Near mountain layer
+    ctx.fillStyle = '#0b1228';
+    for (let x = 0; x < PW; x++) {
+      ctx.fillRect(x, mountainFront[x], 1, horizonY - mountainFront[x]);
+    }
+    // Distant tiny village lights
+    for (const v of villageLights) {
+      const a = 0.55 + 0.45 * Math.sin(time * 2.1 + v.phase);
+      ctx.globalAlpha = a;
+      px(v.x, v.y, v.color, 1, 1);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawStoneViaduct(time) {
+    // Top rail & stone deck
+    px(0, bridgeTopY, '#232e4d', PW, 2);
+    px(0, bridgeTopY + 2, '#161e36', PW, 3);
+
+    // Bridge arches & stone piers
+    const archSpan = 26;
+    const archH = waterStartY - (bridgeTopY + 5);
+    for (let ax = -6; ax < PW + archSpan; ax += archSpan) {
+      // Pier column
+      px(ax, bridgeTopY + 5, '#131a30', 6, archH);
+      px(ax + 1, bridgeTopY + 5, '#1d2745', 2, archH); // subtle moonlit edge
+
+      // Arch top curve
+      const spanW = archSpan - 6;
+      for (let dx = 0; dx < spanW; dx++) {
+        const nx = (dx / (spanW - 1)) * 2 - 1; // -1..1
+        const curveY = Math.round((1 - Math.sqrt(Math.max(0, 1 - nx * nx))) * 8);
+        px(ax + 6 + dx, bridgeTopY + 5, '#141c33', 1, Math.max(1, curveY + 2));
+      }
+
+      // Warm bridge lamp post every 2 arches
+      if ((Math.floor((ax + 6) / archSpan) & 1) === 0) {
+        const lx = ax + 2;
+        const ly = bridgeTopY - 6;
+        px(lx, ly + 1, '#2f3d63', 1, 5);
+        const flicker = 0.8 + 0.2 * Math.sin(time * 4 + ax);
+        ctx.fillStyle = `rgba(255, 198, 92, ${0.22 * flicker})`;
+        ctx.fillRect(lx - 2, ly - 2, 5, 5);
+        px(lx, ly, '#ffe299', 1, 1);
+      }
+    }
+  }
+
+  function getTrainLitWindows() {
+    const windows = [];
+    // Locomotive cab window
+    const locoLeft = trainX + TOTAL_TRAIN_W - LOCO_W;
+    windows.push({ x: locoLeft + 4, w: 5, color: '#ffcf66' });
+    // Passenger cars
+    for (let c = 0; c < CAR_COUNT; c++) {
+      const cx = trainX + c * (CAR_W + CAR_GAP);
+      for (let w = 0; w < 4; w++) {
+        windows.push({ x: cx + 2 + w * 5, w: 3, color: (w === 1 && c === 2) ? '#ffe8a3' : '#ffbd4a' });
+      }
+    }
+    return windows;
+  }
+
+  function drawTrain(time) {
+    const ty = bridgeTopY - 11; // train sits directly on top of bridge deck
+
+    // Draw passenger cars (left to right, locomotive at right front)
+    for (let c = 0; c < CAR_COUNT; c++) {
+      const cx = Math.floor(trainX + c * (CAR_W + CAR_GAP));
+      if (cx + CAR_W < -4 || cx > PW + 4) continue;
+
+      // Connector coupler
+      px(cx + CAR_W, ty + 7, '#0d1324', CAR_GAP, 2);
+
+      // Car body & roof
+      px(cx + 1, ty, '#273559', CAR_W - 2, 2);     // roof highlight
+      px(cx, ty + 2, '#18223d', CAR_W, 8);          // main hull
+      px(cx, ty + 8, '#3b2438', CAR_W, 2);          // vintage burgundy-warm stripe
+      px(cx + 1, ty + 10, '#0a0f1f', CAR_W - 2, 1); // undercarriage/wheels
+
+      // Warm glowing windows
+      for (let w = 0; w < 4; w++) {
+        const wx = cx + 2 + w * 5;
+        const wy = ty + 3;
+        const flick = 0.88 + 0.12 * Math.sin(time * 3.5 + c * 1.7 + w);
+        // Subtle glow halo
+        ctx.fillStyle = `rgba(255, 185, 70, ${0.22 * flick})`;
+        ctx.fillRect(wx - 1, wy - 1, 5, 5);
+        // Crisp amber window pixels
+        px(wx, wy, '#ffbf47', 3, 3);
+        px(wx + 1, wy, '#fff0b3', 1, 2);
+      }
+    }
+
+    // Draw Vintage Steam Locomotive at front (right end)
+    const lx = Math.floor(trainX + TOTAL_TRAIN_W - LOCO_W);
+    if (lx + LOCO_W > -10 && lx < PW + 50) {
+      // Sweeping golden headlight cone (dithered pixel beam!)
+      const beamStartX = lx + LOCO_W;
+      const beamY = ty + 5;
+      const beamLen = 46;
+      for (let dx = 0; dx < beamLen; dx++) {
+        const spread = Math.floor(1 + (dx / beamLen) * 9);
+        const fade = (1 - dx / beamLen) * 0.42;
+        for (let dy = -spread; dy <= spread; dy++) {
+          const vFade = 1 - Math.abs(dy) / (spread + 1);
+          const intensity = fade * vFade;
+          const bx = beamStartX + dx;
+          const by = beamY + dy;
+          if (bx >= 0 && bx < PW && by >= 0 && by < bridgeTopY) {
+            if (intensity * 16 > BAYER4[by & 3][bx & 3]) {
+              px(bx, by, 'rgba(255, 224, 140, 0.34)');
+            }
+          }
+        }
+      }
+
+      // Cab (rear of locomotive)
+      px(lx, ty - 1, '#2d3c63', 10, 2);
+      px(lx + 1, ty + 1, '#1a2440', 9, 9);
+      px(lx + 3, ty + 2, '#ffcf66', 5, 3);
+      px(lx + 4, ty + 2, '#fff4cc', 2, 2);
+
+      // Boiler
+      px(lx + 10, ty + 3, '#1d2947', 13, 6);
+      px(lx + 10, ty + 3, '#31426e', 13, 1);
+      px(lx + 12, ty + 6, '#5c313e', 11, 2); // brass/burgundy trim
+
+      // Smokestack
+      px(lx + 18, ty - 1, '#141c33', 3, 4);
+      px(lx + 17, ty - 2, '#2a395e', 5, 1);
+
+      // Cowcatcher & front lamp
+      px(lx + 23, ty + 7, '#2a395e', 3, 3);
+      px(lx + 23, ty + 4, '#fff7cc', 2, 2);
+
+      // Wheels
+      px(lx + 2, ty + 9, '#0b1020', 21, 2);
+      const wheelPhase = Math.floor(time * 12) & 1;
+      px(lx + 4 + wheelPhase, ty + 10, '#64748b', 1, 1);
+      px(lx + 12 + wheelPhase, ty + 10, '#64748b', 1, 1);
+      px(lx + 18 + wheelPhase, ty + 10, '#64748b', 1, 1);
+    }
+
+    // Steam puffs rising from chimney
+    for (const p of steamPuffs) {
+      const lifeRatio = 1 - p.age / p.life;
+      if (lifeRatio <= 0) continue;
+      ctx.fillStyle = `rgba(210, 224, 248, ${lifeRatio * 0.42})`;
+      const r = Math.max(1, Math.round(p.size));
+      ctx.fillRect(Math.floor(p.x - r), Math.floor(p.y - r), r * 2, Math.max(1, r * 2 - 1));
+    }
+  }
+
+  function drawOceanAndReflections(time) {
+    // Base midnight-teal ocean gradient
+    const waterH = PH - waterStartY;
+    for (let y = waterStartY; y < PH; y++) {
+      const t = (y - waterStartY) / Math.max(1, waterH);
+      const r = Math.round(7 + (1 - t) * 7);
+      const g = Math.round(14 + (1 - t) * 14);
+      const b = Math.round(30 + (1 - t) * 26);
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillRect(0, y, PW, 1);
+    }
+
+    // Subtle horizontal pixel wave glints
+    for (let y = waterStartY + 2; y < PH; y += 3) {
+      const depth = (y - waterStartY) / waterH;
+      const waveOffset = Math.sin(time * 1.4 + y * 0.35) * 6;
+      const segW = Math.round(5 + depth * 12);
+      ctx.fillStyle = 'rgba(120, 165, 220, 0.11)';
+      for (let x = ((y * 19) % 34) - 20; x < PW; x += 34) {
+        ctx.fillRect(Math.floor(x + waveOffset), y, segW, 1);
+      }
+    }
+
+    // Moon shimmer reflection column
+    const moonX = Math.round(PW * 0.78);
+    for (let y = waterStartY + 2; y < PH - 6; y += 2) {
+      const depth = (y - waterStartY) / waterH;
+      const sway = Math.sin(time * 2.1 + y * 0.28) * (1.5 + depth * 4);
+      const w = Math.max(2, Math.round((1 - depth * 0.45) * 10 + Math.sin(time * 3 + y) * 2));
+      ctx.fillStyle = `rgba(255, 234, 170, ${0.22 * (1 - depth * 0.65)})`;
+      ctx.fillRect(Math.floor(moonX - w / 2 + sway), y, w, 1);
+    }
+
+    // 🌟 REAL-TIME TRAIN WINDOW GOLDEN REFLECTIONS FOLLOWING THE TRAIN!
+    const litWindows = getTrainLitWindows();
+    for (const win of litWindows) {
+      if (win.x + win.w < -4 || win.x > PW + 4) continue;
+      for (let dy = 2; dy < Math.min(waterH - 4, 62); dy += 2) {
+        const y = waterStartY + dy;
+        const fade = 1 - dy / 62;
+        const rippleX = Math.sin(time * 3.4 + dy * 0.38 + win.x * 0.15) * (0.8 + dy * 0.055);
+        const rw = Math.max(1, Math.round(win.w + (dy / 22) * (Math.sin(time * 4 + dy) > 0 ? 1 : 0)));
+        ctx.fillStyle = dy < 16 ? '#ffca5c' : '#e89b3c';
+        ctx.globalAlpha = fade * 0.62;
+        ctx.fillRect(Math.floor(win.x + rippleX), y, rw, 1);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Interactive touch water ripples
+    for (const rp of ripples) {
+      const p = rp.age / rp.life;
+      const rx = Math.round(3 + p * 26);
+      const ry = Math.max(1, Math.round(rx * 0.32));
+      ctx.strokeStyle = `rgba(255, 224, 150, ${(1 - p) * 0.55})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.ellipse(Math.floor(rp.x), Math.floor(rp.y), rx, ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function drawFirefliesAndWeather(time) {
+    // Floating warm fireflies
+    for (const f of fireflies) {
+      const glow = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(time * f.speed + f.phase));
+      ctx.fillStyle = `rgba(255, 206, 102, ${glow * 0.32})`;
+      ctx.fillRect(Math.floor(f.x) - 1, Math.floor(f.y) - 1, 3, 3);
+      ctx.fillStyle = `rgba(255, 240, 180, ${glow})`;
+      ctx.fillRect(Math.floor(f.x), Math.floor(f.y), 1, 1);
+    }
+
+    // Weather overlays
+    if (weatherMode === 'rain') {
+      ctx.fillStyle = 'rgba(170, 205, 255, 0.38)';
+      for (const r of raindrops) {
+        for (let i = 0; i < r.len; i++) {
+          ctx.fillRect(Math.floor(r.x - i * 0.25), Math.floor(r.y + i), 1, 1);
+        }
+      }
+    } else if (weatherMode === 'snow') {
+      ctx.fillStyle = 'rgba(235, 245, 255, 0.78)';
+      for (const s of snowflakes) {
+        ctx.fillRect(Math.floor(s.x), Math.floor(s.y), s.size, s.size);
+      }
+    }
+  }
+
+  function spawnShootingStar(sx, sy) {
+    shootingStars.push({
+      x: sx ?? rand(PW * 0.15, PW * 0.85),
+      y: sy ?? rand(14, horizonY * 0.55),
+      vx: rand(65, 105) * (Math.random() < 0.5 ? 1 : -1),
+      vy: rand(26, 48),
+      age: 0,
+      life: rand(0.55, 0.9)
+    });
+  }
+
+  function spawnSteamBurst(count = 4) {
+    const chimneyX = trainX + TOTAL_TRAIN_W - LOCO_W + 19;
+    const chimneyY = bridgeTopY - 14;
+    for (let i = 0; i < count; i++) {
+      steamPuffs.push({
+        x: chimneyX + rand(-1.5, 1.5),
+        y: chimneyY - i * 2,
+        vx: rand(-14, -7),
+        vy: rand(-10, -5),
+        size: rand(1.4, 2.5),
+        age: 0,
+        life: rand(1.1, 2.0)
+      });
+    }
+  }
+
+  let nextAutoStar = 3.5;
+  let steamTimer = 0;
+  let lastTs = performance.now();
+
+  function tick(now) {
+    const dt = Math.min(0.05, (now - lastTs) / 1000);
+    lastTs = now;
+    const time = now / 1000;
+
+    // Update train
+    trainX += TRAIN_SPEED * dt;
+    if (trainX > PW + 28) {
+      trainX = -TOTAL_TRAIN_W - 24;
+    }
+
+    // Periodic steam from chimney
+    steamTimer += dt;
+    if (steamTimer > 0.22) {
+      steamTimer = 0;
+      const chimneyX = trainX + TOTAL_TRAIN_W - LOCO_W + 19;
+      if (chimneyX > -10 && chimneyX < PW + 10) {
+        steamPuffs.push({
+          x: chimneyX + rand(-0.6, 0.6),
+          y: bridgeTopY - 14,
+          vx: rand(-10, -5),
+          vy: rand(-7, -4),
+          size: 1.2,
+          age: 0,
+          life: rand(1.2, 1.9)
+        });
+      }
+    }
+
+    for (let i = steamPuffs.length - 1; i >= 0; i--) {
+      const p = steamPuffs[i];
+      p.age += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.size += dt * 1.4;
+      if (p.age >= p.life) steamPuffs.splice(i, 1);
+    }
+
+    // Clouds
+    for (const c of clouds) {
+      c.x += c.speed * dt;
+      if (c.x > PW + 10) c.x = -c.w - 6;
+    }
+
+    // Auto shooting stars
+    nextAutoStar -= dt;
+    if (nextAutoStar <= 0 && weatherMode === 'clear') {
+      spawnShootingStar();
+      nextAutoStar = rand(5.5, 10.5);
+    }
+    for (let i = shootingStars.length - 1; i >= 0; i--) {
+      const st = shootingStars[i];
+      st.age += dt;
+      st.x += st.vx * dt;
+      st.y += st.vy * dt;
+      if (st.age >= st.life) shootingStars.splice(i, 1);
+    }
+
+    // Fireflies
+    for (const f of fireflies) {
+      f.x += (f.vx + Math.sin(time + f.phase) * 2) * dt;
+      f.y += (f.vy + Math.cos(time * 0.8 + f.phase) * 1.5) * dt;
+      if (f.x < -4) f.x = PW + 3;
+      if (f.x > PW + 4) f.x = -3;
+      if (f.y < bridgeTopY - 35) f.vy = Math.abs(f.vy);
+      if (f.y > PH - 6) f.vy = -Math.abs(f.vy);
+    }
+
+    // Ripples
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      ripples[i].age += dt;
+      if (ripples[i].age >= ripples[i].life) ripples.splice(i, 1);
+    }
+
+    // Weather particles
+    if (weatherMode === 'rain') {
+      for (const r of raindrops) {
+        r.y += r.speed * dt;
+        r.x -= r.speed * 0.25 * dt;
+        if (r.y > PH) { r.y = -10; r.x = rand(0, PW + 30); }
+      }
+    } else if (weatherMode === 'snow') {
+      for (const s of snowflakes) {
+        s.y += s.speed * dt;
+        s.x += Math.sin(time * 1.4 + s.drift) * 8 * dt;
+        if (s.y > PH) { s.y = -3; s.x = rand(0, PW); }
+      }
+    }
+
+    // Render all layers
+    drawDitheredSky();
+    drawMoonAndStars(time);
+    drawMountainsAndVillage(time);
+    drawOceanAndReflections(time);
+    drawStoneViaduct(time);
+    drawTrain(time);
+    drawFirefliesAndWeather(time);
+
+    requestAnimationFrame(tick);
+  }
+
+  // Interactive tap!
+  canvas.addEventListener('pointerdown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * PW;
+    const y = ((e.clientY - rect.top) / rect.height) * PH;
+    if (y < horizonY) {
+      spawnShootingStar(x, y);
+    } else {
+      ripples.push({ x, y: Math.max(waterStartY + 4, y), age: 0, life: 1.3 });
+      spawnSteamBurst(5);
+    }
+    const hint = document.getElementById('hint');
+    if (hint) hint.style.opacity = '0';
+  });
+
+  // Weather & Clock toggle buttons
+  document.querySelectorAll('.ctrl-btn[data-weather]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      weatherMode = btn.dataset.weather;
+      document.querySelectorAll('.ctrl-btn[data-weather]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    });
+  });
+
+  const btnClock = document.getElementById('btnToggleClock');
+  const clockOverlay = document.getElementById('clockOverlay');
+  btnClock.addEventListener('click', (e) => {
+    e.stopPropagation();
+    clockOverlay.classList.toggle('hidden');
+    btnClock.classList.toggle('active');
+  });
+
+  // Live clock text
+  function updateClock() {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const days = ['일', '월', '화', '수', '목', '금', '토'];
+    document.getElementById('clockTime').textContent = `${hh}:${mm}`;
+    document.getElementById('clockDate').textContent = `${d.getMonth() + 1}월 ${d.getDate()}일 ${days[d.getDay()]}요일 · Newt's Drawer`;
+  }
+  updateClock();
+  setInterval(updateClock, 15000);
+
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
